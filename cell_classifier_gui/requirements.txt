@@ -4,3 +4,6 @@ czifile
 scikit-learn
 tqdm
 Pillow
+openpyxl
+torch
+timm

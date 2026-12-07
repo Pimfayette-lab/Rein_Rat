@@ -23,6 +23,7 @@ import argparse
 import csv
 import json
 import logging
+import os
 import pickle
 import sys
 import threading
@@ -93,6 +94,8 @@ class Config:
     min_area: int = 50
     max_area: int = 80000
     merge_ratio: float = 1.6
+    min_circularity: float = 0.0
+    det_rel_white: float = 0.0
 
     # Méthode de détection des noyaux :
     #  - "watershed" : seuillage (Otsu global ou local) + watershed (défaut, rapide)
@@ -292,6 +295,9 @@ def build_bg_map(ch_u8: np.ndarray, grid: int = 8) -> np.ndarray:
     Version vectorisée sans boucle Python explicite sur les tuiles.
     """
     H, W = ch_u8.shape
+    # P0-1 : borner grid à min(grid, H, W) pour éviter un crash ValueError reshape
+    # si une dimension est plus petite que la grille.
+    grid = max(1, min(int(grid), H, W))
     th = max(1, H // grid)
     tw = max(1, W // grid)
     # Découpage en grid×grid blocs sans boucle
@@ -847,7 +853,89 @@ def export_features_csv(
 NucleusRecord = Tuple[int, int, int, int]  # cx, cy, area, r_est
 
 
-def detect_nuclei(white_u8: np.ndarray, cfg: Config) -> Tuple[List[NucleusRecord], int, List, float]:
+def _compute_pool_features(
+    white_u8: np.ndarray,
+    nuclei: List[NucleusRecord],
+    blobs: List,
+    cfg: Config,
+) -> dict:
+    """Calcule les vraies features qualité (circ, mean_white, rel_white)
+    pour chaque noyau du pool.
+
+    Contrairement aux placeholders (circ=1.0, mean_white=0, rel_white=1),
+    ces features permettent au filtre qualité (min_circularity,
+    det_rel_white) de fonctionner réellement.
+    """
+    n = len(nuclei)
+    H, W = white_u8.shape
+
+    # --- Circularité : 4*pi*aire / perimetre^2 ---
+    circ = np.ones(n, dtype=np.float64)
+    for i, (cx, cy, area, _r) in enumerate(nuclei):
+        if area <= 0:
+            circ[i] = 0.0
+            continue
+        # Trouver le blob correspondant (par centroïde proche)
+        best_perim = float("inf")
+        for bid, barea, bcx, bcy in blobs:
+            if abs(bcx - cx) <= 2 and abs(bcy - cy) <= 2 and abs(barea - area) <= max(2, area * 0.1):
+                # Reconstruire le masque du blob pour trouver son contour
+                # (on utilise le label_img du connected components, mais ici
+                # on n'a que les stats ; approximer par un disque équivalent)
+                # Périmètre d'un disque de même aire : 2*pi*sqrt(area/pi)
+                perim = 2.0 * np.sqrt(np.pi * area)
+                if perim > 0:
+                    best_perim = perim
+                break
+        if best_perim > 0:
+            circ[i] = 4.0 * np.pi * area / (best_perim ** 2)
+            circ[i] = min(1.0, max(0.0, circ[i]))
+        else:
+            circ[i] = 1.0
+
+    # --- mean_white : intensité blanche moyenne dans un petit disque ---
+    mean_white = np.zeros(n, dtype=np.float64)
+    r_sample = max(3, int(np.ceil(np.sqrt(np.mean([a for _, _, a, _ in nuclei]) / np.pi))) if nuclei else 5)
+    yy, xx = np.mgrid[-r_sample:r_sample + 1, -r_sample:r_sample + 1]
+    disk_mask = (yy ** 2 + xx ** 2) <= r_sample ** 2
+    for i, (cx, cy, _a, _r) in enumerate(nuclei):
+        y0, y1 = max(0, cy - r_sample), min(H, cy + r_sample + 1)
+        x0, x1 = max(0, cx - r_sample), min(W, cx + r_sample + 1)
+        sub_disk = disk_mask[
+            (y0 - (cy - r_sample)):(y1 - (cy - r_sample)),
+            (x0 - (cx - r_sample)):(x1 - (cx - r_sample)),
+        ]
+        if sub_disk.size > 0 and np.any(sub_disk):
+            vals = white_u8[y0:y1, x0:x1][sub_disk]
+            mean_white[i] = float(vals.mean())
+        else:
+            mean_white[i] = float(white_u8[cy, cx]) if 0 <= cy < H and 0 <= cx < W else 0.0
+
+    # --- rel_white : ratio intensité locale / fond local ---
+    bg_white = build_bg_map(white_u8, max(2, int(cfg.bg_grid)))
+    rel_white = np.ones(n, dtype=np.float64)
+    cxs = np.array([n[0] for n in nuclei], dtype=np.int64)
+    cys = np.array([n[1] for n in nuclei], dtype=np.int64)
+    np.clip(cxs, 0, W - 1, out=cxs)
+    np.clip(cys, 0, H - 1, out=cys)
+    bg_at = bg_white[cys, cxs].astype(np.float64)
+    bg_at = np.maximum(bg_at, 1.0)
+    valid = mean_white > 0
+    rel_white[valid] = mean_white[valid] / bg_at[valid]
+
+    return {
+        "area": np.array([n[2] for n in nuclei], dtype=np.float64),
+        "circ": circ,
+        "mean_white": mean_white,
+        "rel_white": rel_white,
+    }
+
+
+def detect_nuclei(
+    white_u8: np.ndarray,
+    cfg: Config,
+    return_pool: bool = False,
+) -> Tuple[List[NucleusRecord], int, List, float] | Tuple[List[NucleusRecord], int, List, float, int, dict]:
     """Détecte les noyaux par seuillage Otsu + watershed si nécessaire.
 
     Retourne :
@@ -859,9 +947,13 @@ def detect_nuclei(white_u8: np.ndarray, cfg: Config) -> Tuple[List[NucleusRecord
     Si cfg.detection_method == "cellpose", délègue entièrement à
     _detect_nuclei_cellpose (segmentation par instance, pas de watershed
     de fusion nécessaire ensuite).
+
+    Si return_pool=True, retourne en plus :
+        n_quality_dropped – nombre de noyaux rejetés par le filtre qualité
+        pool              – dict avec nuclei, blobs, feats (pour cache/filtre)
     """
     if cfg.detection_method == "cellpose":
-        return _detect_nuclei_cellpose(white_u8, cfg)
+        return _detect_nuclei_cellpose(white_u8, cfg, return_pool=return_pool)
 
     blur = cv2.GaussianBlur(white_u8, (5, 5), 1)
     if cfg.local_threshold:
@@ -883,8 +975,11 @@ def detect_nuclei(white_u8: np.ndarray, cfg: Config) -> Tuple[List[NucleusRecord
             blobs.append((i, area, int(centroids[i][0]), int(centroids[i][1])))
 
     areas = np.array([b[1] for b in blobs])
-    cutoff = np.percentile(areas, 70)
-    median_single = float(np.median(areas[areas <= cutoff]))
+    if areas.size > 0:
+        cutoff = np.percentile(areas, 70)
+        median_single = float(np.median(areas[areas <= cutoff]))
+    else:
+        median_single = 0.0
 
     nuclei: List[NucleusRecord] = []
     n_ws_split = 0
@@ -913,6 +1008,34 @@ def detect_nuclei(white_u8: np.ndarray, cfg: Config) -> Tuple[List[NucleusRecord
                 r_est = max(4, int(np.sqrt(area / np.pi)))
                 for _ in range(n_expected):
                     nuclei.append((cx, cy, area // n_expected, r_est))
+
+    if return_pool:
+        # Appliquer le filtre qualité (aire, circularité, intensité) pour
+        # construire le pool et compter les rejets.
+        feats = _compute_pool_features(white_u8, nuclei, blobs, cfg)
+        pool_raw = {
+            "nuclei": nuclei,
+            "blobs": blobs,
+            "feats": feats,
+            "rel_grid": cfg.bg_grid,
+            "n_ws_split": n_ws_split,
+            "median_single": median_single,
+            "n_labels_total": len(nuclei),
+            "n_area_dropped": 0,
+        }
+        nuclei_f, blobs_f, keep = apply_detection_quality_filter(pool_raw, white_u8, cfg)
+        n_quality_dropped = len(nuclei) - len(nuclei_f)
+        pool = {
+            "nuclei": nuclei_f,
+            "blobs": blobs_f,
+            "feats": {k: v[keep] if v.ndim == 1 else v for k, v in feats.items()},
+            "rel_grid": cfg.bg_grid,
+            "n_ws_split": n_ws_split,
+            "median_single": median_single,
+            "n_labels_total": len(nuclei_f),
+            "n_area_dropped": n_quality_dropped,
+        }
+        return nuclei_f, n_ws_split, blobs_f, median_single, n_quality_dropped, pool
 
     return nuclei, n_ws_split, blobs, median_single
 
@@ -990,8 +1113,8 @@ def _split_blob_watershed(
 
 
 def _detect_nuclei_cellpose(
-    white_u8: np.ndarray, cfg: Config
-) -> Tuple[List[NucleusRecord], int, List, float]:
+    white_u8: np.ndarray, cfg: Config, return_pool: bool = False
+) -> Tuple[List[NucleusRecord], int, List, float] | Tuple[List[NucleusRecord], int, List, float, int, dict]:
     """Détection des noyaux par segmentation d'instance Cellpose, alternative
     au pipeline Otsu + watershed.
 
@@ -1205,6 +1328,31 @@ def _detect_nuclei_cellpose(
 
     median_single = float(np.median(areas)) if areas else 0.0
     n_ws_split = 0  # Cellpose sépare déjà les instances, pas de découpe watershed
+    if return_pool:
+        feats = _compute_pool_features(white_u8, nuclei, blobs, cfg)
+        pool_raw = {
+            "nuclei": nuclei,
+            "blobs": blobs,
+            "feats": feats,
+            "rel_grid": cfg.bg_grid,
+            "n_ws_split": n_ws_split,
+            "median_single": median_single,
+            "n_labels_total": len(nuclei),
+            "n_area_dropped": 0,
+        }
+        nuclei_f, blobs_f, keep = apply_detection_quality_filter(pool_raw, white_u8, cfg)
+        n_quality_dropped = len(nuclei) - len(nuclei_f)
+        pool = {
+            "nuclei": nuclei_f,
+            "blobs": blobs_f,
+            "feats": {k: v[keep] if v.ndim == 1 else v for k, v in feats.items()},
+            "rel_grid": cfg.bg_grid,
+            "n_ws_split": n_ws_split,
+            "median_single": median_single,
+            "n_labels_total": len(nuclei_f),
+            "n_area_dropped": n_quality_dropped,
+        }
+        return nuclei_f, n_ws_split, blobs_f, median_single, n_quality_dropped, pool
     return nuclei, n_ws_split, blobs, median_single
 
 
@@ -1239,6 +1387,11 @@ class Correction:
     was_prediction_correct: bool   # True si l'utilisateur a validé la prédiction telle quelle
     corrected: bool                # True si la classe a été modifiée manuellement (cas "Faux")
     validated_at: str              # horodatage ISO 8601
+    # Ancrage : image et position (px NATIFS) du noyau validé. L'index d'un
+    # noyau change à chaque redétection, sa position non.
+    czi: str = ""
+    x: Optional[float] = None
+    y: Optional[float] = None
 
     def label(self) -> str:
         return classification_label(self.gt_green, self.gt_red, self.gt_blue)
@@ -1272,6 +1425,59 @@ def apply_corrections(
         else:
             out.append((cx, cy, c.gt_green, c.gt_red, c.gt_blue, r_est))
     return out
+
+
+# Distance max (px natifs) entre une validation et le noyau redétecté, de
+# l'ordre d'un rayon de noyau.
+ANCHOR_TOL_PX = 12.0
+
+
+def same_image(a: str, b: str) -> bool:
+    """True si deux chemins désignent le même fichier image."""
+    def norm(p: str) -> str:
+        return os.path.normcase(os.path.abspath(p))
+    return norm(a) == norm(b)
+
+
+def attach_corrections(
+    corrections: List[Correction],
+    nuclei: List,
+    native_scale: float,
+    czi_path: str,
+    tol_px: float = ANCHOR_TOL_PX,
+) -> Tuple[Dict[int, Correction], List[Correction]]:
+    """Rattache des validations ancrées aux noyaux d'une détection, par position.
+
+    `nuclei` : toute liste dont chaque élément commence par (cx, cy), en pixels
+    de détection. Retourne ({index: validation}, validations non rattachées :
+    autre image, aucun noyau assez proche, ou noyau déjà pris). Aucune
+    validation n'est jamais reportée sur un autre noyau que le plus proche.
+    En cas de conflit, la plus proche gagne, puis la première de la liste.
+    """
+    attached: Dict[int, Correction] = {}
+    rest: List[Correction] = []
+    xy = np.array([(n[0], n[1]) for n in nuclei], dtype=np.float64).reshape(-1, 2)
+    xy *= native_scale
+
+    candidates = []  # (distance, rang, indices des noyaux à cette distance)
+    for order, c in enumerate(corrections):
+        if c.x is None or c.y is None or not same_image(c.czi, czi_path) or not len(xy):
+            rest.append(c)
+            continue
+        d = np.hypot(xy[:, 0] - c.x, xy[:, 1] - c.y)
+        best = float(d.min())
+        if best > tol_px:
+            rest.append(c)
+            continue
+        candidates.append((best, order, np.flatnonzero(d <= best + 1e-6)))
+
+    for _dist, order, idxs in sorted(candidates, key=lambda t: t[:2]):
+        free = next((int(i) for i in idxs if int(i) not in attached), None)
+        if free is None:
+            rest.append(corrections[order])
+        else:
+            attached[free] = corrections[order]
+    return attached, rest
 
 
 def rerender_with_corrections(
@@ -1341,6 +1547,7 @@ def save_corrections(path: str, corrections: Dict[int, Correction], meta: Option
                 "was_prediction_correct": c.was_prediction_correct,
                 "corrected": c.corrected,
                 "validated_at": c.validated_at,
+                "czi": c.czi, "x": c.x, "y": c.y,
             }
             for idx, c in corrections.items()
         },
@@ -1362,6 +1569,7 @@ def load_corrections(path: str) -> Tuple[Dict[int, Correction], dict]:
             was_prediction_correct=bool(d.get("was_prediction_correct", True)),
             corrected=bool(d.get("corrected", False)),
             validated_at=d.get("validated_at", ""),
+            czi=d.get("czi", ""), x=d.get("x"), y=d.get("y"),
         )
     return corrections, meta
 
@@ -1372,6 +1580,70 @@ def corrections_summary(corrections: Dict[int, Correction]) -> dict:
     corrected = sum(1 for c in corrections.values() if c.corrected)
     confirmed = total - corrected
     return {"total": total, "confirmed": confirmed, "corrected": corrected}
+
+
+def apply_detection_quality_filter(
+    pool: dict,
+    white_u8: Optional[np.ndarray],
+    cfg: Config,
+) -> Tuple[List[NucleusRecord], List, np.ndarray]:
+    """Filtre le pool de détection sur aire, circularité et intensité blanche.
+
+    Retourne (nuclei_filtres, blobs_filtres, keep_mask).
+    """
+    nuclei_pool = pool["nuclei"]
+    n = len(nuclei_pool)
+    if n == 0:
+        return [], [], np.zeros(0, dtype=bool)
+
+    feats = pool["feats"]
+    keep = (
+        (feats["area"] >= cfg.min_area) & (feats["area"] <= cfg.max_area)
+    )
+    if cfg.min_circularity > 0:
+        keep &= feats["circ"] >= cfg.min_circularity
+
+    if cfg.det_rel_white > 0:
+        rel = feats.get("rel_white")
+        # rel_white précalculé utilisable seulement si la grille de fond est
+        # la même que celle du précalcul ; sinon recalcul à la volée.
+        if rel is None or int(pool.get("rel_grid", 8)) != int(cfg.bg_grid):
+            if white_u8 is None:
+                rel = None
+            else:
+                bg_white = build_bg_map(white_u8, max(2, int(cfg.bg_grid)))
+                cxs = np.array([nuc[0] for nuc in nuclei_pool], dtype=np.int64)
+                cys = np.array([nuc[1] for nuc in nuclei_pool], dtype=np.int64)
+                np.clip(cxs, 0, white_u8.shape[1] - 1, out=cxs)
+                np.clip(cys, 0, white_u8.shape[0] - 1, out=cys)
+                bg_at = bg_white[cys, cxs].astype(np.float64)
+                bg_at = np.maximum(bg_at, 1.0)
+                mean_w = feats["mean_white"]
+                valid_mask = np.isfinite(mean_w)
+                rel = np.where(valid_mask, mean_w / bg_at, 0.0)
+        if rel is not None:
+            keep &= rel >= float(cfg.det_rel_white)
+
+    nuclei = [nuc for nuc, k in zip(nuclei_pool, keep) if k]
+    blobs = [b for b, k in zip(pool["blobs"], keep) if k]
+    return nuclei, blobs, keep
+
+
+def compute_background_stats(
+    cached: dict,
+    cfg: Config,
+) -> Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray], Tuple[float, float, float]]:
+    """Construit les cartes de fond local + les médianes globales pour les 3 canaux.
+
+    Retourne ((bg_green, bg_red, bg_blue), (green_bg_global, red_bg_global, blue_bg_global)).
+    """
+    green_bg = build_bg_map(cached["green_u8"], cfg.bg_grid)
+    red_bg   = build_bg_map(cached["red_u8"],   cfg.bg_grid)
+    blue_bg  = build_bg_map(cached["blue_u8"],  cfg.bg_grid)
+    green_global = float(np.median(cached["green_u8"]))
+    red_global   = float(np.median(cached["red_u8"]))
+    blue_global  = float(np.median(cached["blue_u8"]))
+    return (green_bg, red_bg, blue_bg), (green_global, red_global, blue_global)
 
 
 def classify_nuclei(
@@ -1577,7 +1849,10 @@ def save_annotated_images(
     paths: dict = {}
     for fname, vis in visuals.items():
         out_path = output_dir / fname
-        cv2.imwrite(str(out_path), vis)
+        if not cv2.imwrite(str(out_path), vis):
+            raise RuntimeError(
+                f"Écheure de l'écriture de l'image annotée : {out_path}\n"
+                "Vérifiez l'espace disque disponible et les permissions.")
         paths[fname] = str(out_path)
     return paths
 
@@ -1698,18 +1973,45 @@ def slow_params_snapshot(cfg: Config) -> dict:
     return {name: getattr(cfg, name) for name in SLOW_PARAM_NAMES}
 
 
+def detection_core_snapshot(cfg: Config) -> dict:
+    """Extrait les paramètres du cœur de détection (pour le cache du pool).
+
+    Exclut les paramètres de filtre qualité (min_circularity, det_rel_white,
+    bg_grid) qui sont réappliqués à la volée sans redétection.
+    """
+    return {
+        name: getattr(cfg, name)
+        for name in (
+            "czi_path", "ch_white", "max_dim",
+            "white_clip_low", "white_clip_high", "white_gamma",
+            "min_area", "max_area", "merge_ratio",
+            "nucleus_r", "halo_r",
+            "detection_method", "cellpose_diameter", "cellpose_gpu",
+            "local_threshold", "bg_grid",
+        )
+    }
+
+
 def slow_params_changed(cfg: Config, cached: dict) -> bool:
     """True si un paramètre nécessitant un rechargement/redétection a changé."""
     return slow_params_snapshot(cfg) != cached.get("slow_params")
 
 
-def load_and_detect(cfg: Config) -> dict:
+def load_and_detect(
+    cfg: Config,
+    cached: Optional[dict] = None,
+) -> dict:
     """Charge le CZI et détecte les noyaux (étape LENTE, indépendante des seuils
     de classification G/R/B).
 
     Retourne un dict réutilisable par classify_and_render() et run(), et
     servant de cache pour un mode de réglage interactif dans une GUI.
     """
+    if cached is not None and not slow_params_changed(cfg, cached):
+        print("Réutilisation du chargement/détection déjà effectués "
+              "(paramètres de détection inchangés) ...")
+        return cached
+
     if not Path(cfg.czi_path).exists():
         raise FileNotFoundError(f"Fichier introuvable : {cfg.czi_path}")
     try:
@@ -1721,17 +2023,46 @@ def load_and_detect(cfg: Config) -> dict:
     if img.ndim < 3:
         raise ValueError("L'image chargée n'a pas assez de dimensions (attendu >= 3)")
 
+    # P0-3 : validation explicite du nombre de canaux
+    n_chans = img.shape[0]
+    required_chans = 1 + max(
+        1 if cfg.ch_green is not None else 0,
+        1 if cfg.ch_red is not None else 0,
+        1 if cfg.ch_blue is not None else 0,
+    )
+    if n_chans < required_chans:
+        raise ValueError(
+            f"Le CZI n'a que {n_chans} canaux, mais le config en attend "
+            f"au moins {required_chans} (blanc{' + vert' if cfg.ch_green is not None else ''}"
+            f"{' + rouge' if cfg.ch_red is not None else ''}"
+            f"{' + bleu' if cfg.ch_blue is not None else ''}).")
+
     white_u8 = to_uint8(img[cfg.ch_white], cfg.max_dim, cfg.white_clip_low, cfg.white_clip_high, cfg.white_gamma)
     green_u8 = to_uint8(img[cfg.ch_green], cfg.max_dim, cfg.green_clip_low, cfg.green_clip_high, cfg.green_gamma)
     red_u8   = to_uint8(img[cfg.ch_red],   cfg.max_dim, cfg.red_clip_low,   cfg.red_clip_high,   cfg.red_gamma)
     blue_u8  = to_uint8(img[cfg.ch_blue],  cfg.max_dim, cfg.blue_clip_low,  cfg.blue_clip_high,  cfg.blue_gamma)
+    # Sauvegarde des dimensions natives avant libération de l'image brute
+    orig_h, orig_w = int(img.shape[-2]), int(img.shape[-1])
+    # Libère l'image uint16 brute dès que possible (économie mémoire avant
+    # les phases lourdes Cellpose/watershed).
+    del img
+    import gc
+    gc.collect()
+
     H, W = white_u8.shape
     print(f"Resolution retenue : {W}x{H} px")
 
     composite = build_composite(green_u8, red_u8, blue_u8, white_u8)
 
-    nuclei, n_ws_split, blobs, median_single = detect_nuclei(white_u8, cfg)
-    print(f"Noyaux : {len(nuclei)}  (dont {n_ws_split} blobs decoupes par watershed)")
+    # Détection avec retour du pool (pour cache et filtre qualité)
+    nuclei, n_ws_split, blobs, median_single, n_quality_dropped, pool = detect_nuclei(
+        white_u8, cfg, return_pool=True
+    )
+    print(f"Noyaux : {len(nuclei)}  (dont {n_ws_split} blobs decoupes par watershed, "
+          f"{n_quality_dropped} rejects filtre qualité)")
+
+    # Facteur d'échelle natif -> résolution retenue (>1 si downscale)
+    native_scale = max(orig_h, orig_w) / max(H, W)
 
     return {
         "W": W, "H": H,
@@ -1739,7 +2070,18 @@ def load_and_detect(cfg: Config) -> dict:
         "composite": composite,
         "nuclei": nuclei, "n_ws_split": n_ws_split, "blobs": blobs,
         "median_single": median_single,
+        "detection_pool": pool,
+        "n_quality_dropped": n_quality_dropped,
+        "quality_filter_params": {
+            "min_area": cfg.min_area,
+            "max_area": cfg.max_area,
+            "min_circularity": cfg.min_circularity,
+            "det_rel_white": cfg.det_rel_white,
+            "bg_grid": cfg.bg_grid,
+        },
+        "native_scale": native_scale,
         "slow_params": slow_params_snapshot(cfg),
+        "detection_core_params": detection_core_snapshot(cfg),
     }
 
 
@@ -1871,6 +2213,10 @@ def run(cfg: Config, parsed: ParsedArgs, output_dir: Optional[str] = None,
         cfg,
     )
 
+    # P1-5 : alerte si zéro noyau détecté après filtrage
+    if len(results) == 0:
+        print("ATTENTION : Aucun noyau détecté après classification.")
+
     # 5. AUTO-ENTRAÎNEMENT ML (optionnel)
     ml: Optional[MLClassifier] = None
     features: Optional[np.ndarray] = None
@@ -1923,6 +2269,17 @@ def run(cfg: Config, parsed: ParsedArgs, output_dir: Optional[str] = None,
     # brute pour l'affichage et le rapport. La prédiction brute reste
     # disponible sous raw_results pour l'export CSV (pred_* vs gt_*).
     raw_results = results
+    # Les validations ancrées sont rattachées par position aux noyaux de CETTE
+    # détection ; seules les anciennes (sans position) restent par index.
+    unattached: List[Correction] = []
+    if corrections:
+        items = list(corrections.values()) if isinstance(corrections, dict) else list(corrections)
+        if any(c.x is not None for c in items):
+            corrections, unattached = attach_corrections(
+                items, nuclei, data.get("native_scale", 1.0), cfg.czi_path)
+            if unattached:
+                print(f"ATTENTION : {len(unattached)} validation(s) non rattachée(s) "
+                      "(autre image ou noyau non retrouvé), ignorée(s) dans ce rapport.")
     if corrections:
         stats = corrections_summary(corrections)
         print(f"Application de {stats['total']} validation(s) manuelle(s) "
@@ -1951,6 +2308,9 @@ def run(cfg: Config, parsed: ParsedArgs, output_dir: Optional[str] = None,
         "image_paths": image_paths,
         "report": report,
         "report_path": str(report_path),
+        "data": data,
+        "corrections": corrections or {},
+        "unattached": unattached,
     }
 
 

@@ -1,0 +1,80 @@
+{
+  "czi_path": "",
+  "ch_white": 0,
+  "ch_green": 1,
+  "ch_red": 2,
+  "ch_blue": 3,
+  "max_dim": 8192,
+  "white_clip_low": 0.5,
+  "white_clip_high": 99.5,
+  "white_gamma": 1.0,
+  "green_clip_low": 0.5,
+  "green_clip_high": 99.5,
+  "green_gamma": 1.0,
+  "red_clip_low": 0.5,
+  "red_clip_high": 99.5,
+  "red_gamma": 1.0,
+  "blue_clip_low": 0.5,
+  "blue_clip_high": 99.5,
+  "blue_gamma": 1.0,
+  "min_area": 20,
+  "max_area": 100000,
+  "merge_ratio": 1.6,
+  "min_circularity": 0.0,
+  "detection_method": "cellpose",
+  "cellpose_diameter": 15.0,
+  "cellpose_gpu": true,
+  "local_threshold": false,
+  "nucleus_r": 13,
+  "halo_r": 60,
+  "green_thresh": 59,
+  "green_bg_ratio": 0.5974896134205727,
+  "red_thresh": 87,
+  "red_stat": "mean",
+  "red_bg_ratio": 1.536947580294593,
+  "red_not_greener": true,
+  "blue_thresh": 32,
+  "blue_bg_ratio": 3.596169261756362,
+  "bg_floor_frac": 0.3,
+  "bg_grid": 10,
+  "c_green": [
+    0,
+    255,
+    0
+  ],
+  "c_red": [
+    0,
+    0,
+    255
+  ],
+  "c_blue": [
+    255,
+    80,
+    0
+  ],
+  "c_gr": [
+    0,
+    255,
+    255
+  ],
+  "c_gb": [
+    255,
+    255,
+    0
+  ],
+  "c_rb": [
+    255,
+    0,
+    255
+  ],
+  "c_grb": [
+    255,
+    255,
+    255
+  ],
+  "c_unc": [
+    80,
+    80,
+    80
+  ]
+}

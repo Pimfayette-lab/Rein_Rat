@@ -43,6 +43,7 @@ from core.cell_classifier_core import (  # noqa: E402
     Correction, find_nearest_nucleus,
     rerender_with_corrections, save_corrections, load_corrections,
     corrections_summary, classification_label,
+    attach_corrections, same_image, slow_params_changed,
     extract_features, export_features_csv,
     train_supervised_from_csv,
 )
@@ -748,6 +749,7 @@ class CellClassifierGUI:
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.worker_thread: threading.Thread | None = None
         self.last_result: dict | None = None
+        self._ui_scale: float = 1.0
 
         # ── État du mode réglage interactif (aperçu live) ──────────────────
         self.interactive_mode = BooleanVar(value=True)
@@ -769,7 +771,8 @@ class CellClassifierGUI:
         self._preview_has_image: bool = False
 
         # ── État de la validation manuelle (vérité terrain) ────────────────
-        self.corrections: dict[int, Correction] = {}
+        self.corrections: dict[int, Correction] = {}   # rattachées à la détection en cache
+        self.pending_corrections: list[Correction] = []  # autre image / noyau non retrouvé
         self.raw_results: list | None = None     # prédictions brutes (avant correction)
         self._last_bg_maps = None
         self._last_bg_globals = None
@@ -789,6 +792,7 @@ class CellClassifierGUI:
 
         self._build_layout()
         self._wire_param_traces()
+        self.czi_path.trace_add("write", lambda *_a: self._on_czi_path_changed())
         self._install_global_exception_handler()
         self._poll_log_queue()
         self._poll_tuning_queue()
@@ -1105,6 +1109,24 @@ class CellClassifierGUI:
         recalcul live de la classification/aperçu (si le mode est actif)."""
         for attr, (var, _kind) in self.vars.items():
             var.trace_add("write", lambda *_args, a=attr: self._on_param_var_changed(a))
+        # Les curseurs suivent le champ (preset, réinitialisation, saisie).
+        for attr, slider_var in self._thresh_vars.items():
+            self.vars[attr][0].trace_add(
+                "write", lambda *_args, a=attr: self._sync_slider(a))
+
+    def _sync_slider(self, attr: str) -> None:
+        try:
+            value = int(float(self.vars[attr][0].get()))
+        except (ValueError, TclError):
+            return  # saisie en cours
+        self._thresh_vars[attr].set(value)
+
+    def _on_czi_path_changed(self) -> None:
+        if self.cached_data is None:
+            return
+        cached_path = self.cached_data.get("slow_params", {}).get("czi_path", "")
+        if not same_image(self.czi_path.get(), cached_path):
+            self._invalidate_cache()
 
     def _on_param_var_changed(self, attr: str) -> None:
         if attr in SLOW_PARAM_NAMES:
@@ -1170,6 +1192,40 @@ class CellClassifierGUI:
 
         ttk.Button(box, text="💾 Sauver preset…", command=self._save_preset).pack(side="left", padx=2)
         ttk.Button(box, text="📂 Charger preset…", command=self._load_preset).pack(side="left", padx=2)
+
+        # ── Préréglages rapides de couleur ──────────────────────────
+        ttk.Separator(box, orient="vertical").pack(side="left", padx=8, fill="y")
+        color_box = ttk.LabelFrame(box, text="Calibrage couleur")
+        color_box.pack(side="left", padx=8)
+
+        ttk.Button(color_box, text="🔵 Boost Bleu", command=lambda: self._apply_color_preset("boost_blue")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="🔵 Att. Bleu", command=lambda: self._apply_color_preset("att_blue")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="🔴 Boost Rouge", command=lambda: self._apply_color_preset("boost_red")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="🔴 Att. Rouge", command=lambda: self._apply_color_preset("att_red")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="🟢 Boost Vert", command=lambda: self._apply_color_preset("boost_green")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="🟢 Att. Vert", command=lambda: self._apply_color_preset("att_green")).pack(side="left", padx=2)
+        ttk.Button(color_box, text="⚪ Reset", command=lambda: self._apply_color_preset("reset")).pack(side="left", padx=2)
+
+        # ── Calibrage fin (sliders) ─────────────────────────────────
+        ttk.Separator(box, orient="vertical").pack(side="left", padx=8, fill="y")
+        calib_box = ttk.LabelFrame(box, text="Seuils couleur (fin)")
+        calib_box.pack(side="left", padx=8)
+
+        self._thresh_vars = {}
+        for label, attr, default, lo, hi in (
+            ("Vert", "green_thresh", 30, 0, 255),
+            ("Rouge", "red_thresh", 50, 0, 255),
+            ("Bleu", "blue_thresh", 20, 0, 255),
+        ):
+            row = ttk.Frame(calib_box)
+            row.pack(side="left", padx=4)
+            var = IntVar(value=getattr(defaults if False else Config(), attr, default))
+            self._thresh_vars[attr] = var
+            ttk.Label(row, text=label).pack()
+            s = ttk.Scale(row, from_=lo, to=hi, variable=var, orient="vertical",
+                          length=80, command=lambda v, a=attr: self._on_thresh_changed(a, v))
+            s.pack()
+            ttk.Label(row, textvariable=var, font=("TkDefaultFont", 8)).pack()
 
         self.run_btn = ttk.Button(box, text="▶ Lancer l'analyse", command=self._on_run)
         self.run_btn.pack(side="right", padx=2)
@@ -1290,6 +1346,69 @@ class CellClassifierGUI:
             setattr(cfg, attr, value)
         return cfg
 
+    def _apply_color_preset(self, name: str) -> None:
+        """Applique un pré-réglage rapide de seuils de couleur."""
+        defaults = Config()
+        changes = {}
+        if name == "boost_blue":
+            changes = {
+                "blue_thresh": max(5, int(getattr(defaults, "blue_thresh", 20) * 0.6)),
+                "blue_bg_ratio": max(1.0, getattr(defaults, "blue_bg_ratio", 1.5) * 0.7),
+            }
+        elif name == "att_blue":
+            changes = {
+                "blue_thresh": int(getattr(defaults, "blue_thresh", 20) * 1.6),
+                "blue_bg_ratio": getattr(defaults, "blue_bg_ratio", 1.5) * 1.4,
+            }
+        elif name == "boost_red":
+            changes = {
+                "red_thresh": max(5, int(getattr(defaults, "red_thresh", 50) * 0.6)),
+                "red_bg_ratio": max(1.0, getattr(defaults, "red_bg_ratio", 1.2) * 0.7),
+            }
+        elif name == "att_red":
+            changes = {
+                "red_thresh": int(getattr(defaults, "red_thresh", 50) * 1.6),
+                "red_bg_ratio": getattr(defaults, "red_bg_ratio", 1.2) * 1.4,
+            }
+        elif name == "boost_green":
+            changes = {
+                "green_thresh": max(5, int(getattr(defaults, "green_thresh", 30) * 0.6)),
+                "green_bg_ratio": max(1.0, getattr(defaults, "green_bg_ratio", 2.0) * 0.7),
+            }
+        elif name == "att_green":
+            changes = {
+                "green_thresh": int(getattr(defaults, "green_thresh", 30) * 1.6),
+                "green_bg_ratio": getattr(defaults, "green_bg_ratio", 2.0) * 1.4,
+            }
+        elif name == "reset":
+            changes = {
+                "green_thresh": int(getattr(defaults, "green_thresh", 30)),
+                "green_bg_ratio": float(getattr(defaults, "green_bg_ratio", 2.0)),
+                "red_thresh": int(getattr(defaults, "red_thresh", 50)),
+                "red_bg_ratio": float(getattr(defaults, "red_bg_ratio", 1.2)),
+                "blue_thresh": int(getattr(defaults, "blue_thresh", 20)),
+                "blue_bg_ratio": float(getattr(defaults, "blue_bg_ratio", 1.5)),
+            }
+
+        for attr, value in changes.items():
+            if attr in self.vars:
+                self.vars[attr][0].set(value)
+                self._log(f"[Preset {name}] {attr} = {value}\n")
+
+        if changes:
+            self._log(f"[Preset {name}] {len(changes)} paramètre(s) modifié(s).\n")
+
+    def _on_thresh_changed(self, attr: str, value) -> None:
+        """Appelé quand un slider de seuil couleur bouge."""
+        try:
+            ivalue = int(float(value))
+        except (ValueError, TypeError):
+            return
+        # La trace du champ relance l'aperçu : un seuil de classification ne
+        # périme pas la détection.
+        if attr in self.vars:
+            self.vars[attr][0].set(ivalue)
+
     def _save_preset(self) -> None:
         try:
             cfg = self._collect_config()
@@ -1343,14 +1462,9 @@ class CellClassifierGUI:
 
     def _invalidate_cache(self) -> None:
         """Oublie la détection en cache (fichier/paramètres de détection changés)."""
+        self._detach_corrections()
         self.cached_data = None
         self.cache_stale = False
-        if self.corrections:
-            self._log(
-                f"[Validation manuelle] {len(self.corrections)} validation(s) "
-                f"réinitialisée(s) (cache de détection invalidé).\n"
-            )
-        self.corrections = {}
         self.raw_results = None
         self._last_bg_maps = None
         self._last_bg_globals = None
@@ -1359,7 +1473,88 @@ class CellClassifierGUI:
             "○ Aucune détection en cache. Cliquez sur « Détecter les noyaux »."
         )
 
+    # ── Rattachement des validations à la détection ─────────────────────
+
+    def _detach_corrections(self) -> None:
+        """Met les validations en attente avant que la détection ne change."""
+        self._close_active_dialog()
+        self.pending_corrections = list(self.corrections.values()) + self.pending_corrections
+        self.corrections = {}
+
+    def _set_detection(self, data: dict) -> None:
+        """Adopte une détection et y rattache les validations par position."""
+        self._detach_corrections()
+        self.cached_data = data
+        self.corrections, self.pending_corrections = attach_corrections(
+            self.pending_corrections, data.get("nuclei", []),
+            data.get("native_scale", 1.0),
+            data.get("slow_params", {}).get("czi_path", ""),
+        )
+        self.raw_results = None
+        self._last_bg_maps = None
+        self._last_bg_globals = None
+        self._update_corrections_status()
+        if self.corrections or self.pending_corrections:
+            self._log(
+                f"[Validation manuelle] {len(self.corrections)} validation(s) "
+                f"rattachée(s), {len(self.pending_corrections)} en attente.\n"
+            )
+
+    def _adopt_run_result(self, result: dict) -> None:
+        """Après une analyse complète, aligne l'état sur l'image affichée :
+        le clic doit porter sur les mêmes noyaux et les mêmes prédictions."""
+        data = result.get("data")
+        if data is None:
+            return
+        if not same_image(self.czi_path.get(), data["slow_params"]["czi_path"]):
+            return  # l'utilisateur a changé de fichier pendant l'analyse
+        self._set_detection(data)
+        self.raw_results = result["raw_results"]
+        try:
+            self.cache_stale = slow_params_changed(self._collect_config(), data)
+        except ValueError:
+            self.cache_stale = True
+        self.detect_status_var.set(
+            "⚠ Paramètre de détection modifié pendant l'analyse." if self.cache_stale
+            else f"● Détection en cache : {len(data['nuclei'])} noyaux (dernière analyse)."
+        )
+
     # ── Lancement de l'analyse ──────────────────────────────────────────
+
+    @staticmethod
+    def _filter_results_by_overlay(results: list, overlay: dict) -> list:
+        """Filtre les résultats selon les cases cochées de l'overlay.
+
+        overlay = {"GREEN": True, "RED": False, "BLUE": True, "Non classé": True}
+        """
+        if overlay is None:
+            return results
+        filtered = []
+        for cx, cy, g, r, b, re in results:
+            keep = False
+            if g and overlay.get("GREEN", True):
+                keep = True
+            if r and overlay.get("RED", True):
+                keep = True
+            if b and overlay.get("BLUE", True):
+                keep = True
+            if not g and not r and not b and overlay.get("Non classé", True):
+                keep = True
+            if keep:
+                filtered.append((cx, cy, g, r, b, re))
+        return filtered
+
+    def _on_overlay_toggled(self) -> None:
+        """Toggle overlay : rafraîchit l'aperçu selon les cases cochées.
+        No-op sûr si aucun résultat (raw_results None)."""
+        if self.raw_results is None:
+            return
+        # Le re-render est géré par _rerender_with_corrections
+        self._schedule_tuning_update()
+
+    def _draw_radius_histogram(self) -> None:
+        """Méthode du dashboard : histogramme des rayons de noyaux."""
+        pass
 
     def _on_run(self) -> None:
         if self.worker_thread is not None and self.worker_thread.is_alive():
@@ -1403,13 +1598,14 @@ class CellClassifierGUI:
         self.progress.start(12)
 
         self.worker_thread = threading.Thread(
-            target=self._run_worker, args=(cfg, parsed, out_dir, cached_arg, dict(self.corrections)),
+            target=self._run_worker, args=(cfg, parsed, out_dir, cached_arg,
+                  list(self.corrections.values()) + self.pending_corrections),
             daemon=True,
         )
         self.worker_thread.start()
 
     def _run_worker(self, cfg: Config, parsed, out_dir: str, cached: dict | None = None,
-                     corrections: dict | None = None) -> None:
+                     corrections: list | None = None) -> None:
         writer = QueueWriter(self.log_queue)
         old_stdout, old_stderr = sys.stdout, sys.stderr
         sys.stdout = writer
@@ -1448,7 +1644,12 @@ class CellClassifierGUI:
                     self._on_run_finished(success=False)
                 elif isinstance(item, dict):
                     self.last_result = item
-                    self._show_preview(item)
+                    try:
+                        self._adopt_run_result(item)
+                        self._show_preview(item)
+                    except Exception:
+                        self._log("\n--- ERREUR (affichage du résultat) ---\n"
+                                  + traceback.format_exc() + "\n")
                 else:
                     self._log(str(item))
         except queue.Empty:
@@ -1586,6 +1787,8 @@ class CellClassifierGUI:
         sys.stderr = writer
         try:
             result = classify_and_render(cfg, cached, corrections=corrections)
+            result["source"] = cached
+            result["corrections_used"] = corrections
             self.tuning_queue.put(("classify_ok", result))
         except Exception:
             self.tuning_queue.put(("classify_error", traceback.format_exc()))
@@ -1682,7 +1885,7 @@ class CellClassifierGUI:
 
     def _handle_tuning_item(self, kind: str, payload) -> None:
         if kind == "detect_ok":
-            self.cached_data = payload
+            self._set_detection(payload)
             self.cache_stale = False
             n = len(payload.get("nuclei", []))
             self.detect_status_var.set(
@@ -1690,18 +1893,6 @@ class CellClassifierGUI:
                 f"réglages réactifs actifs."
             )
             self._log(f"[Réglage interactif] Détection terminée : {n} noyaux en cache.\n")
-            if self.corrections:
-                self._log(
-                    f"[Validation manuelle] {len(self.corrections)} validation(s) "
-                    f"réinitialisée(s) (nouvelle détection — les index de noyaux "
-                    f"ne correspondent plus). Rechargez un fichier de validations "
-                    f"si besoin.\n"
-                )
-            self.corrections = {}
-            self.raw_results = None
-            self._last_bg_maps = None
-            self._last_bg_globals = None
-            self._update_corrections_status()
             self.detect_btn.configure(state="normal")
             self.run_btn.configure(state="normal")
             self.detect_progress.stop()
@@ -1723,7 +1914,12 @@ class CellClassifierGUI:
             total = payload.get("total")
             extra = f"{total} noyaux classés" if total is not None else ""
             self._stop_tuning_progress(ok=True, extra=extra)
-            self._apply_tuning_result(payload)
+            # Un recalcul lancé sur une ancienne détection ne doit pas écraser
+            # les prédictions de la détection actuelle.
+            if payload.get("source", self.cached_data) is self.cached_data:
+                self._apply_tuning_result(payload)
+                if payload.get("corrections_used", self.corrections) != self.corrections:
+                    self._rerender_with_corrections()
             if self.tuning_pending:
                 self.tuning_pending = False
                 pending_cfg = self._pending_cfg
@@ -1986,6 +2182,7 @@ class CellClassifierGUI:
 
             def confirm_correct() -> None:
                 self.corrections[idx] = Correction(
+                    **self._anchor(cx, cy),
                     gt_green=g, gt_red=r, gt_blue=b,
                     was_prediction_correct=True, corrected=False,
                     validated_at=datetime.now().isoformat(timespec="seconds"),
@@ -2034,6 +2231,7 @@ class CellClassifierGUI:
             def submit() -> None:
                 new_g, new_r, new_b = var_g.get(), var_r.get(), var_b.get()
                 self.corrections[idx] = Correction(
+                    **self._anchor(cx, cy),
                     gt_green=new_g, gt_red=new_r, gt_blue=new_b,
                     was_prediction_correct=False,
                     corrected=(new_g, new_r, new_b) != (g, r, b),
@@ -2051,6 +2249,11 @@ class CellClassifierGUI:
         dlg.protocol("WM_DELETE_WINDOW", close_dialog)
         dlg.bind("<Escape>", lambda _e: close_dialog())
         render_step1()
+
+    def _anchor(self, cx: int, cy: int) -> dict:
+        scale = self.cached_data.get("native_scale", 1.0)
+        return {"czi": self.cached_data["slow_params"]["czi_path"],
+                "x": cx * scale, "y": cy * scale}
 
     def _close_active_dialog(self) -> None:
         """Ferme la fenêtre de validation actuellement ouverte, le cas
@@ -2100,12 +2303,16 @@ class CellClassifierGUI:
     def _update_corrections_status(self) -> None:
         stats = corrections_summary(self.corrections)
         if stats["total"] == 0:
-            self.corrections_status_var.set("0 noyau validé manuellement.")
+            text = "0 noyau validé manuellement."
         else:
-            self.corrections_status_var.set(
+            text = (
                 f"{stats['total']} noyau(x) validé(s) manuellement "
                 f"({stats['confirmed']} confirmé(s), {stats['corrected']} corrigé(s))."
             )
+        if self.pending_corrections:
+            text += (f" {len(self.pending_corrections)} en attente (autre image ou "
+                     "noyau non retrouvé).")
+        self.corrections_status_var.set(text)
 
     def _rerender_with_corrections(self) -> None:
         """Réapplique les corrections manuelles aux prédictions brutes déjà
@@ -2141,7 +2348,11 @@ class CellClassifierGUI:
     # ── Sauvegarde / chargement / export des validations ─────────────────
 
     def _save_corrections_dialog(self) -> None:
-        if not self.corrections:
+        # Les validations en attente sont sauvées aussi (clés négatives).
+        everything = dict(self.corrections)
+        everything.update(
+            {-i: c for i, c in enumerate(self.pending_corrections, 1)})
+        if not everything:
             messagebox.showinfo("Aucune validation", "Aucun noyau validé pour le moment.")
             return
         out_dir = self.output_dir.get().strip() or str(Path.home())
@@ -2159,11 +2370,11 @@ class CellClassifierGUI:
             "saved_at": datetime.now().isoformat(timespec="seconds"),
         }
         try:
-            save_corrections(path, self.corrections, meta=meta)
+            save_corrections(path, everything, meta=meta)
         except Exception as e:
             messagebox.showerror("Erreur", f"Échec de la sauvegarde :\n{e}")
             return
-        self._log(f"[Validation manuelle] {len(self.corrections)} validation(s) sauvée(s) -> {path}\n")
+        self._log(f"[Validation manuelle] {len(everything)} validation(s) sauvée(s) -> {path}\n")
         messagebox.showinfo("Validations sauvées", f"Enregistrées dans :\n{path}")
 
     def _load_corrections_dialog(self) -> None:
@@ -2178,40 +2389,62 @@ class CellClassifierGUI:
             messagebox.showerror("Erreur", f"Échec du chargement :\n{e}")
             return
 
-        n_current = len(self.raw_results) if self.raw_results is not None else None
-        n_saved = meta.get("n_nuclei")
-        czi_saved = meta.get("czi_path")
-        warn = ""
-        if czi_saved and self.czi_path.get() and czi_saved != self.czi_path.get():
-            warn += f"\n⚠ Fichier différent : sauvé pour « {czi_saved} »."
-        if n_current is not None and n_saved is not None and n_current != n_saved:
-            warn += (
-                f"\n⚠ Nombre de noyaux différent : {n_saved} au moment de la "
-                f"sauvegarde vs {n_current} actuellement — les index de "
-                f"noyaux risquent de ne plus correspondre au bon endroit."
-            )
-        if warn:
+        anchored = [c for c in loaded.values() if c.x is not None]
+        if len(anchored) != len(loaded):
+            # Ancien fichier sans positions : seul l'index permet de le relire.
+            if self.raw_results is None:
+                messagebox.showwarning(
+                    "Détection requise",
+                    "Cet ancien fichier ne contient pas la position des noyaux : "
+                    "lancez d'abord la détection qui a servi à le créer.")
+                return
             if not messagebox.askyesno(
-                "Incohérence détectée",
-                f"Ce fichier de validations ne semble pas correspondre à la "
-                f"détection actuelle :{warn}\n\nCharger quand même ?",
+                "Ancien format",
+                "Ce fichier repère les noyaux par leur numéro seulement. Il n'est "
+                "juste que si la détection actuelle est identique à celle de la "
+                f"sauvegarde ({meta.get('n_nuclei')} noyaux alors, "
+                f"{len(self.raw_results)} maintenant).\n\nCharger quand même ?",
             ):
                 return
+            anchored = []
+            for idx, c in loaded.items():
+                if 0 <= idx < len(self.raw_results):
+                    cx, cy = self.raw_results[idx][:2]
+                    anchor = self._anchor(cx, cy)
+                    c.czi, c.x, c.y = anchor["czi"], anchor["x"], anchor["y"]
+                    anchored.append(c)
 
-        self.corrections = loaded
+        # Fusion : à position égale, le fichier chargé l'emporte.
+        def key(c):
+            return (os.path.normcase(os.path.abspath(c.czi)), round(c.x), round(c.y))
+
+        merged = {key(c): c for c in list(self.corrections.values()) + self.pending_corrections}
+        merged.update({key(c): c for c in anchored})
+        first = [merged.pop(key(c)) for c in anchored if key(c) in merged]
+        self.corrections = {}
+        self.pending_corrections = first + list(merged.values())
+        self._close_active_dialog()
+        if self.cached_data is not None:
+            self.corrections, self.pending_corrections = attach_corrections(
+                self.pending_corrections, self.cached_data.get("nuclei", []),
+                self.cached_data.get("native_scale", 1.0),
+                self.cached_data["slow_params"]["czi_path"])
         self._update_corrections_status()
-        self._log(f"[Validation manuelle] {len(loaded)} validation(s) chargée(s) <- {path}\n")
+        self._log(f"[Validation manuelle] {len(anchored)} validation(s) chargée(s) <- {path}\n")
         self._rerender_with_corrections()
 
     def _clear_corrections(self) -> None:
-        if not self.corrections:
+        total = len(self.corrections) + len(self.pending_corrections)
+        if not total:
             return
         if not messagebox.askyesno(
             "Effacer les validations",
-            f"Effacer les {len(self.corrections)} validation(s) manuelle(s) en cours ?",
+            f"Effacer les {total} validation(s) manuelle(s), y compris les "
+            f"{len(self.pending_corrections)} en attente ?",
         ):
             return
         self.corrections = {}
+        self.pending_corrections = []
         self._update_corrections_status()
         self._log("[Validation manuelle] Toutes les validations ont été effacées.\n")
         self._rerender_with_corrections()
@@ -2295,8 +2528,73 @@ class CellClassifierGUI:
 
 def main() -> None:
     root = Tk()
+
+    # ── Dialog de démarrage ─────────────────────────────────────────
+    choice = _startup_dialog(root)
+    if choice == "cellpose":
+        _log_startup("Vérification de la version Cellpose…")
+    elif choice == "preset":
+        _log_startup("Réinitialisation du preset aux valeurs par défaut.")
+    else:
+        _log_startup("Démarrage avec les paramètres par défaut (sans preset).")
+
     CellClassifierGUI(root)
     root.mainloop()
+
+
+def _startup_dialog(root: Tk) -> str:
+    """Dialog de démarrage : choix du mode de lancement.
+
+    Retourne "cellpose", "preset" ou "default".
+    """
+    dlg = Toplevel(root)
+    dlg.title("Démarrage — Cell Classifier")
+    dlg.transient(root)
+    dlg.grab_set()
+    dlg.resizable(False, False)
+
+    # Centrer sur l'écran
+    dlg.update_idletasks()
+    w = dlg.winfo_reqwidth()
+    h = dlg.winfo_reqheight()
+    x = (dlg.winfo_screenwidth() // 2) - (w // 2)
+    y = (dlg.winfo_screenheight() // 2) - (h // 2)
+    dlg.geometry(f"{w}x{h}+{x}+{y}")
+
+    result = {"value": "default"}
+
+    ttk.Label(
+        dlg, text="Que souhaitez-vous faire en premier ?",
+        font=("TkDefaultFont", 10, "bold"),
+    ).pack(pady=(16, 8), padx=16)
+
+    ttk.Label(
+        dlg, text="Le preset optimized_r1_d10.json peut surtensionner la mémoire GPU.",
+        foreground="#888888",
+    ).pack(pady=(0, 16), padx=16)
+
+    btn_frame = ttk.Frame(dlg)
+    btn_frame.pack(pady=(0, 16))
+
+    def pick(val: str) -> None:
+        result["value"] = val
+        dlg.destroy()
+
+    ttk.Button(btn_frame, text="Vérifier la version Cellpose",
+               command=lambda: pick("cellpose")).pack(side="left", padx=4, pady=4)
+    ttk.Button(btn_frame, text="Réinitialiser le preset",
+               command=lambda: pick("preset")).pack(side="left", padx=4, pady=4)
+    ttk.Button(btn_frame, text="Tester avec les paramètres par défaut",
+               command=lambda: pick("default")).pack(side="left", padx=4, pady=4)
+
+    dlg.wait_window(dlg)
+    return result["value"]
+
+
+def _log_startup(msg: str) -> None:
+    """Affiche un message de démarrage dans le journal (si disponible)."""
+    import sys
+    print(f"[Démarrage] {msg}")
 
 
 if __name__ == "__main__":

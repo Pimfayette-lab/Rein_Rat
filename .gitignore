@@ -1,0 +1,16 @@
+# Caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Sorties générées
+*.log
+*.err
+annotated_*.png
+cell_report*.txt
+
+# Données et modèles
+*.czi
+*.npz
+*.pkl
+*.pt

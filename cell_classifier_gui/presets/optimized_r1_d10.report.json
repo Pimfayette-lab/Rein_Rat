@@ -1,0 +1,229 @@
+{
+  "summary": {
+    "avg_val_det_f1": 0.013333358107035476,
+    "avg_val_det_ap": 0.004324580012613955,
+    "avg_val_cls_f1": 0.6352273825675283,
+    "n_folds": 4,
+    "n_trials_s1": 4,
+    "n_trials_s2": 100
+  },
+  "defaults": {
+    "det_f1": 0.05474871487747667,
+    "cls_macro_f1": 0.4490296005952394,
+    "cls_f1_per_color": {
+      "green": 0.4730593607305936,
+      "red": 0.4577540106951872,
+      "blue": 0.4162754303599374
+    }
+  },
+  "folds": [
+    {
+      "fold": 0,
+      "train_size": 1118,
+      "val_size": 61,
+      "s1_best_score": 0.7960644007155635,
+      "s1_recall": 0.7960644007155635,
+      "s1_prec": 0.025514592053207958,
+      "s1_params": {
+        "s1_detection_method": "cellpose",
+        "s1_cellpose_diameter": 10.0,
+        "s1_cellpose_gpu": true,
+        "s1_cellpose_cellprob": 0.0,
+        "s1_cellpose_flow": 0.4,
+        "s1_cellpose_white_smooth": 0.0,
+        "s1_min_area": 40,
+        "s1_max_area": 100000,
+        "s1_merge_ratio": 1.6,
+        "s1_nucleus_r": 13,
+        "s1_halo_r": 60,
+        "s1_white_clip_low": 0.5,
+        "s1_white_clip_high": 99.5,
+        "s1_white_gamma": 1.0,
+        "s1_min_circularity": 0.6,
+        "s1_det_rel_white": 3.0,
+        "s1_local_threshold": false,
+        "s1_bg_grid": 10,
+        "s1_bg_floor_frac": 0.3
+      },
+      "s2_best_f1": 0.6836660476955658,
+      "s2_f1_per_color": {
+        "green": 0.7271418286537077,
+        "red": 0.6640625,
+        "blue": 0.6597938144329897
+      },
+      "val_det_f1": 0.0030335117190853677,
+      "val_det_recall": 0.8688524590163934,
+      "val_det_prec": 0.0015194082908090132,
+      "val_det_ap": 0.0009059113582936759,
+      "val_det_ap_per_tol": {
+        "5.0": 0.0005446935382145519,
+        "10.0": 0.0005446935382145519,
+        "20.0": 0.0007167020239665157,
+        "30.0": 0.0012040594002637464,
+        "40.0": 0.0015194082908090132
+      },
+      "val_cls_macro_f1": 0.6618089213833894,
+      "val_cls_f1_per_color": {
+        "green": 0.4857142857142857,
+        "red": 0.6486486486486487,
+        "blue": 0.851063829787234
+      }
+    },
+    {
+      "fold": 1,
+      "train_size": 651,
+      "val_size": 528,
+      "s1_best_score": 0.7972350230414746,
+      "s1_recall": 0.7972350230414746,
+      "s1_prec": 0.014878734017544866,
+      "s1_params": {
+        "s1_detection_method": "cellpose",
+        "s1_cellpose_diameter": 10.0,
+        "s1_cellpose_gpu": true,
+        "s1_cellpose_cellprob": 0.0,
+        "s1_cellpose_flow": 0.4,
+        "s1_cellpose_white_smooth": 0.0,
+        "s1_min_area": 40,
+        "s1_max_area": 100000,
+        "s1_merge_ratio": 1.6,
+        "s1_nucleus_r": 13,
+        "s1_halo_r": 60,
+        "s1_white_clip_low": 0.5,
+        "s1_white_clip_high": 99.5,
+        "s1_white_gamma": 1.0,
+        "s1_min_circularity": 0.6,
+        "s1_det_rel_white": 3.0,
+        "s1_local_threshold": false,
+        "s1_bg_grid": 10,
+        "s1_bg_floor_frac": 0.3
+      },
+      "s2_best_f1": 0.6666034950526653,
+      "s2_f1_per_color": {
+        "green": 0.7524038461538461,
+        "red": 0.6224066390041494,
+        "blue": 0.625
+      },
+      "val_det_f1": 0.023948037277605194,
+      "val_det_recall": 0.803030303030303,
+      "val_det_prec": 0.012155266326472106,
+      "val_det_ap": 0.0080671979817671,
+      "val_det_ap_per_tol": {
+        "5.0": 0.00547560346310418,
+        "10.0": 0.005504271544062841,
+        "20.0": 0.007253024482541138,
+        "30.0": 0.009947824092655237,
+        "40.0": 0.012155266326472106
+      },
+      "val_cls_macro_f1": 0.6936914936914937,
+      "val_cls_f1_per_color": {
+        "green": 0.6634920634920635,
+        "red": 0.7142857142857143,
+        "blue": 0.7032967032967034
+      }
+    },
+    {
+      "fold": 2,
+      "train_size": 651,
+      "val_size": 528,
+      "s1_best_score": 0.7972350230414746,
+      "s1_recall": 0.7972350230414746,
+      "s1_prec": 0.014878734017544866,
+      "s1_params": {
+        "s1_detection_method": "cellpose",
+        "s1_cellpose_diameter": 10.0,
+        "s1_cellpose_gpu": true,
+        "s1_cellpose_cellprob": 0.0,
+        "s1_cellpose_flow": 0.4,
+        "s1_cellpose_white_smooth": 0.0,
+        "s1_min_area": 40,
+        "s1_max_area": 100000,
+        "s1_merge_ratio": 1.6,
+        "s1_nucleus_r": 13,
+        "s1_halo_r": 60,
+        "s1_white_clip_low": 0.5,
+        "s1_white_clip_high": 99.5,
+        "s1_white_gamma": 1.0,
+        "s1_min_circularity": 0.6,
+        "s1_det_rel_white": 3.0,
+        "s1_local_threshold": false,
+        "s1_bg_grid": 10,
+        "s1_bg_floor_frac": 0.3
+      },
+      "s2_best_f1": 0.7009324800692932,
+      "s2_f1_per_color": {
+        "green": 0.6702557200538358,
+        "red": 0.6947368421052632,
+        "blue": 0.7378048780487805
+      },
+      "val_det_f1": 0.023948037277605194,
+      "val_det_recall": 0.803030303030303,
+      "val_det_prec": 0.012155266326472106,
+      "val_det_ap": 0.007648643999770654,
+      "val_det_ap_per_tol": {
+        "5.0": 0.004988246086806949,
+        "10.0": 0.0050169141677656095,
+        "20.0": 0.00639298205378132,
+        "30.0": 0.009689811364027292,
+        "40.0": 0.012155266326472106
+      },
+      "val_cls_macro_f1": 0.6551060848921999,
+      "val_cls_f1_per_color": {
+        "green": 0.7653958944281525,
+        "red": 0.6195652173913043,
+        "blue": 0.5803571428571429
+      }
+    },
+    {
+      "fold": 3,
+      "train_size": 1117,
+      "val_size": 62,
+      "s1_best_score": 0.8066248880931065,
+      "s1_recall": 0.8066248880931065,
+      "s1_prec": 0.025829940943753224,
+      "s1_params": {
+        "s1_detection_method": "cellpose",
+        "s1_cellpose_diameter": 10.0,
+        "s1_cellpose_gpu": true,
+        "s1_cellpose_cellprob": 0.0,
+        "s1_cellpose_flow": 0.4,
+        "s1_cellpose_white_smooth": 0.0,
+        "s1_min_area": 40,
+        "s1_max_area": 100000,
+        "s1_merge_ratio": 1.6,
+        "s1_nucleus_r": 13,
+        "s1_halo_r": 60,
+        "s1_white_clip_low": 0.5,
+        "s1_white_clip_high": 99.5,
+        "s1_white_gamma": 1.0,
+        "s1_min_circularity": 0.6,
+        "s1_det_rel_white": 3.0,
+        "s1_local_threshold": false,
+        "s1_bg_grid": 10,
+        "s1_bg_floor_frac": 0.3
+      },
+      "s2_best_f1": 0.6895409333875454,
+      "s2_f1_per_color": {
+        "green": 0.7130307467057101,
+        "red": 0.6692015209125475,
+        "blue": 0.6863905325443787
+      },
+      "val_det_f1": 0.0024038461538461535,
+      "val_det_recall": 0.6774193548387096,
+      "val_det_prec": 0.0012040594002637464,
+      "val_det_ap": 0.0006765667106243907,
+      "val_det_ap_per_tol": {
+        "5.0": 0.0004013531334212488,
+        "10.0": 0.0004013531334212488,
+        "20.0": 0.0006020297001318732,
+        "30.0": 0.000774038185883837,
+        "40.0": 0.0012040594002637464
+      },
+      "val_cls_macro_f1": 0.5303030303030303,
+      "val_cls_f1_per_color": {
+        "green": 0.7575757575757576,
+        "red": 0.3333333333333333,
+        "blue": 0.5
+      }
+    }
+  ]
+}
