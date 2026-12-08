@@ -2528,73 +2528,8 @@ class CellClassifierGUI:
 
 def main() -> None:
     root = Tk()
-
-    # ── Dialog de démarrage ─────────────────────────────────────────
-    choice = _startup_dialog(root)
-    if choice == "cellpose":
-        _log_startup("Vérification de la version Cellpose…")
-    elif choice == "preset":
-        _log_startup("Réinitialisation du preset aux valeurs par défaut.")
-    else:
-        _log_startup("Démarrage avec les paramètres par défaut (sans preset).")
-
     CellClassifierGUI(root)
     root.mainloop()
-
-
-def _startup_dialog(root: Tk) -> str:
-    """Dialog de démarrage : choix du mode de lancement.
-
-    Retourne "cellpose", "preset" ou "default".
-    """
-    dlg = Toplevel(root)
-    dlg.title("Démarrage — Cell Classifier")
-    dlg.transient(root)
-    dlg.grab_set()
-    dlg.resizable(False, False)
-
-    # Centrer sur l'écran
-    dlg.update_idletasks()
-    w = dlg.winfo_reqwidth()
-    h = dlg.winfo_reqheight()
-    x = (dlg.winfo_screenwidth() // 2) - (w // 2)
-    y = (dlg.winfo_screenheight() // 2) - (h // 2)
-    dlg.geometry(f"{w}x{h}+{x}+{y}")
-
-    result = {"value": "default"}
-
-    ttk.Label(
-        dlg, text="Que souhaitez-vous faire en premier ?",
-        font=("TkDefaultFont", 10, "bold"),
-    ).pack(pady=(16, 8), padx=16)
-
-    ttk.Label(
-        dlg, text="Le preset optimized_r1_d10.json peut surtensionner la mémoire GPU.",
-        foreground="#888888",
-    ).pack(pady=(0, 16), padx=16)
-
-    btn_frame = ttk.Frame(dlg)
-    btn_frame.pack(pady=(0, 16))
-
-    def pick(val: str) -> None:
-        result["value"] = val
-        dlg.destroy()
-
-    ttk.Button(btn_frame, text="Vérifier la version Cellpose",
-               command=lambda: pick("cellpose")).pack(side="left", padx=4, pady=4)
-    ttk.Button(btn_frame, text="Réinitialiser le preset",
-               command=lambda: pick("preset")).pack(side="left", padx=4, pady=4)
-    ttk.Button(btn_frame, text="Tester avec les paramètres par défaut",
-               command=lambda: pick("default")).pack(side="left", padx=4, pady=4)
-
-    dlg.wait_window(dlg)
-    return result["value"]
-
-
-def _log_startup(msg: str) -> None:
-    """Affiche un message de démarrage dans le journal (si disponible)."""
-    import sys
-    print(f"[Démarrage] {msg}")
 
 
 if __name__ == "__main__":
